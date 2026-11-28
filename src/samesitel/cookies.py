@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 SAMESITE_VALUES = ("strict", "lax", "none")
 
 _COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_INTEGER_RE = re.compile(r"^[+-]?[0-9]+$")
 
 # A deliberately small suffix table: multi-label public suffixes first, then
 # the single-label top level domains the exercise cares about.
@@ -50,8 +51,20 @@ _PUBLIC_SUFFIXES = frozenset(
 _DEFAULT_POLICY = {"require_secure_for_none": True, "lax_methods": ("GET", "HEAD")}
 
 
+def _canonical_samesite(value):
+    """Map a SameSite token to a canonical value; unrecognized means Lax."""
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in SAMESITE_VALUES:
+            return token
+    return "lax"
+
+
 def _site_for_host(host):
-    host = host.strip(".").lower()
+    """Return the registrable domain of a bare host name."""
+    if not isinstance(host, str):
+        raise ValueError("invalid url")
+    host = host.strip().lower().strip(".")
     if not host:
         raise ValueError("invalid url")
     try:
@@ -63,7 +76,33 @@ def _site_for_host(host):
     labels = host.split(".")
     if len(labels) == 1:
         return host
+    # Longest matching public suffix wins; the registrable domain is that
+    # suffix plus one label to its left.  No known suffix means the last two
+    # labels form the site.
+    for index in range(len(labels) - 1):
+        if ".".join(labels[index:]) in _PUBLIC_SUFFIXES:
+            if index == 0:
+                return host
+            return ".".join(labels[index - 1 :])
     return ".".join(labels[-2:])
+
+
+def _site_from_reference(value):
+    """Turn a top-level document reference (site, host or URL) into a site."""
+    if not isinstance(value, str):
+        raise ValueError("invalid request")
+    text = value.strip()
+    if not text:
+        raise ValueError("invalid request")
+    if "://" in text:
+        return site_of(text)
+    try:
+        parts = urlsplit("//" + text)
+    except ValueError:
+        raise ValueError("invalid request")
+    if parts.hostname:
+        return _site_for_host(parts.hostname)
+    return _site_for_host(text)
 
 
 def site_of(url):
@@ -86,12 +125,23 @@ def _int_or_none(text):
     if not isinstance(text, str):
         return None
     token = text.strip()
-    if not token:
+    if not token or not _INTEGER_RE.match(token):
         return None
     try:
         return int(token, 10)
     except ValueError:
         return None
+
+
+def _max_age_or_none(value):
+    """Coerce a Max-Age value to an int, ignoring anything that is not one."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return _int_or_none(value)
+    return None
 
 
 def normalize_cookie(cookie):
@@ -107,7 +157,9 @@ def normalize_cookie(cookie):
     if not isinstance(value, str):
         raise ValueError("invalid cookie")
     for char in value:
-        if ord(char) < 0x20 or ord(char) == 0x7F or char == ";":
+        code = ord(char)
+        # Semicolons and control characters (Cc: U+0000-U+001F, U+007F-U+009F).
+        if char == ";" or code < 0x20 or 0x7F <= code <= 0x9F:
             raise ValueError("invalid cookie")
     domain = cookie.get("domain")
     if domain is not None:
@@ -118,7 +170,7 @@ def normalize_cookie(cookie):
     if host is not None:
         if not isinstance(host, str):
             raise ValueError("invalid cookie")
-        host = host.strip(".").lower() or None
+        host = host.strip().lower().strip(".") or None
     path = cookie.get("path")
     if path is None:
         path = ""
@@ -126,18 +178,8 @@ def normalize_cookie(cookie):
         raise ValueError("invalid cookie")
     elif not path.startswith("/"):
         path = ""
-    samesite = cookie.get("samesite")
-    if samesite is None:
-        samesite = "none"
-    if not isinstance(samesite, str):
-        raise ValueError("invalid cookie")
-    samesite = samesite.strip().lower()
-    if samesite not in SAMESITE_VALUES:
-        samesite = "none"
-    max_age = cookie.get("max_age")
-    if max_age is not None:
-        if isinstance(max_age, bool) or not isinstance(max_age, int):
-            raise ValueError("invalid cookie")
+    samesite = _canonical_samesite(cookie.get("samesite"))
+    max_age = _max_age_or_none(cookie.get("max_age"))
     return {
         "name": name,
         "value": value,
@@ -170,20 +212,19 @@ def parse_cookie(header):
         if not segment:
             continue
         key, _, raw = segment.partition("=")
-        key = key.strip()
+        key = key.strip().lower()
         raw = raw.strip()
-        if key == "Domain":
+        if key == "domain":
             cookie["domain"] = raw.lstrip(".").lower() or None
-        elif key == "Path":
+        elif key == "path":
             cookie["path"] = raw if raw.startswith("/") else ""
-        elif key == "Secure":
+        elif key == "secure":
             cookie["secure"] = True
-        elif key == "HttpOnly":
+        elif key == "httponly":
             cookie["httponly"] = True
-        elif key == "SameSite":
-            token = raw.lower()
-            cookie["samesite"] = token if token in SAMESITE_VALUES else "lax"
-        elif key == "Max-Age":
+        elif key == "samesite":
+            cookie["samesite"] = _canonical_samesite(raw)
+        elif key == "max-age":
             parsed_age = _int_or_none(raw)
             if parsed_age is not None:
                 cookie["max_age"] = parsed_age
@@ -229,7 +270,7 @@ def _domain_match(host, domain):
         pass
     else:
         return False
-    return host.endswith(domain)
+    return host.endswith("." + domain)
 
 
 def _path_match(request_path, cookie_path):
@@ -244,7 +285,7 @@ def _path_match(request_path, cookie_path):
     return len(request_path) > len(cookie_path) and request_path[len(cookie_path)] == "/"
 
 
-def should_send(cookie, request, policy=None, _shared_site=None):
+def should_send(cookie, request, policy=None):
     """Return whether a cookie may be attached to a request."""
     normalized = normalize_cookie(cookie)
     if not isinstance(request, Mapping):
@@ -269,13 +310,16 @@ def should_send(cookie, request, policy=None, _shared_site=None):
     request_site = _site_for_host(host)
     context_site = request_site
     raw_site = request.get("site")
-    if raw_site is not None:
-        if not isinstance(raw_site, str) or not raw_site.strip():
-            raise ValueError("invalid request")
-        context_site = _site_for_host(raw_site)
-    if _shared_site is not None:
-        context_site = _shared_site
+    if raw_site is not None and not (
+        isinstance(raw_site, str) and not raw_site.strip()
+    ):
+        context_site = _site_from_reference(raw_site)
     config = _resolve_policy(policy)
+
+    # Order matters: expiry first, then transport, binding, path and SameSite.
+    max_age = normalized["max_age"]
+    if max_age is not None and max_age <= 0:
+        return False
 
     if normalized["secure"] and scheme != "https":
         return False
@@ -291,44 +335,41 @@ def should_send(cookie, request, policy=None, _shared_site=None):
     else:
         cookie_site = request_site
 
+    if not _path_match(request_path, normalized["path"]):
+        return False
+
     samesite = normalized["samesite"]
     if samesite == "none":
+        if config["require_secure_for_none"] and not normalized["secure"]:
+            return False
         return True
+
     same_site = context_site == cookie_site
     if samesite == "strict":
         return same_site
     if same_site:
         return True
-    if top_level:
-        return True
-    return method in ("GET", "HEAD", "POST")
+    return top_level and method in config["lax_methods"]
 
 
 def batch_should_send(items):
-    """Decide independent cookies and return one boolean per item."""
+    """Decide independent cookies and return one boolean per item.
+
+    Every item is evaluated from its own request; no site or policy state is
+    carried from one entry to the next.
+    """
     results = []
-    shared_site = None
     for item in items or ():
+        if not isinstance(item, Mapping):
+            results.append(False)
+            continue
         try:
-            if not isinstance(item, Mapping):
-                results.append(False)
-                continue
-            request = item.get("request")
-            if shared_site is None and isinstance(request, Mapping):
-                raw_site = request.get("site")
-                if isinstance(raw_site, str) and raw_site.strip():
-                    shared_site = _site_for_host(raw_site)
-                else:
-                    url = request.get("url")
-                    if isinstance(url, str) and url:
-                        shared_site = site_of(url)
             results.append(
                 bool(
                     should_send(
                         item.get("cookie"),
-                        request,
+                        item.get("request"),
                         item.get("policy"),
-                        _shared_site=shared_site,
                     )
                 )
             )
